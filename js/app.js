@@ -205,7 +205,7 @@ let composing = false;
 let pendingRender = false;
 
 function render() {
-  if (composing) { pendingRender = true; return; }
+  if (composing || drag?.started) { pendingRender = true; return; }
   pendingRender = false;
   const a = document.activeElement;
   const key = a?.dataset?.k;
@@ -504,7 +504,7 @@ function viewSummary(session) {
   return `<section class="card">
       <div class="row-h"><h3>品項彙總</h3><div class="total">${esc(countText(orders, session, shops))}・$${totalOf(orders)}</div></div>
       ${byShop.map((g) => `${multi ? `<div class="row-h shop-h"><b>${KIND_ICON[g.kind]} ${esc(g.name)}</b><span class="sub">${g.orders.length} ${KIND_UNIT[g.kind]}・$${totalOf(g.orders)}</span></div>` : ''}
-      <ul class="list">${aggregate(g.orders).map((r) => `<li><span class="grow">${esc(drinkLabel(r))}</span><span class="cnt">× ${r.count}</span><span class="money">$${r.total}</span></li>`).join('')}</ul>`).join('')}
+      <div class="scroller"><table><thead><tr><th>品項</th><th class="n">數量</th><th class="n">金額</th></tr></thead><tbody>${aggregate(g.orders).map((r) => `<tr><td>${esc(drinkLabel(r))}</td><td class="n">${r.count}</td><td class="n">$${r.total}</td></tr>`).join('')}<tr class="tot"><td>合計</td><td class="n">${g.orders.length}</td><td class="n">$${totalOf(g.orders)}</td></tr></tbody></table></div>`).join('')}
       <div class="btns">
         ${btn('copySummary', `📋 複製彙總（給店家${multi ? '，每家一段' : ''}）`, { cls: 'sm' })}
         ${btn('copyDetail', '📋 複製明細（Excel）', { cls: 'sm' })}
@@ -597,18 +597,20 @@ function viewRoster() {
         <input type="text" data-k="newUnit" data-bind="roster.newUnit" data-rerender data-enter="addUnit" maxlength="60" placeholder="新增單位名稱" value="${esc(r.newUnit)}">
         ${btn('addUnit', '＋ 新增', { cls: 'primary', disabled: !r.newUnit.trim() })}
       </div>
+      <p class="hint">拖曳單位左邊的「⋮⋮」調整單位順序；拖曳姓名調整同一單位內的順序（也可以點一下後按方向鍵）。調整完記得按「儲存名單」。</p>
     </section>
-    ${draft.map((u, i) => `<section class="card">
+    <div class="unit-list" id="unitList">${draft.map((u, i) => `<section class="card unit-card" data-ukey="${esc(u.key)}">
       <div class="unit-head">
+        <button type="button" class="grip" data-drag="unit" aria-label="調整「${esc(u.name)}」的順序：拖曳，或按上下方向鍵" title="拖曳調整順序">⋮⋮</button>
         <input type="text" class="unit-name" data-k="un-${u.key}" data-bind="roster.draft.${i}.name" data-dirty="roster" maxlength="60" value="${esc(u.name)}">
         ${confirmBtn(`delUnit:${u.key}`, '刪除單位', '確認刪除單位')}
       </div>
-      <div class="members">${u.members.map((m) => `<span class="member">${esc(m)}<button type="button" class="x" data-act="removeMember" data-key="${esc(u.key)}" data-v="${esc(m)}" aria-label="移除 ${esc(m)}">✕</button></span>`).join('') || '<span class="none">還沒有人員</span>'}</div>
+      <div class="members">${u.members.map((m) => `<span class="member" data-drag="member" data-name="${esc(m)}" tabindex="0" title="拖曳調整順序" aria-label="${esc(m)}：拖曳，或按左右方向鍵調整順序"><span class="mn">${esc(m)}</span><button type="button" class="x" data-act="removeMember" data-key="${esc(u.key)}" data-v="${esc(m)}" aria-label="移除 ${esc(m)}">✕</button></span>`).join('') || '<span class="none">還沒有人員</span>'}</div>
       <div class="add-row">
         <input type="text" data-k="ua-${u.key}" data-bind="roster.add.${u.key}" data-rerender data-enter="addMembers" data-key="${esc(u.key)}" placeholder="新增姓名（可一次輸入多位，用逗號或空白分隔）" value="${esc(r.add[u.key] ?? '')}">
         ${btn('addMembers', '加入', { attrs: `data-key="${esc(u.key)}"`, disabled: !(r.add[u.key] ?? '').trim() })}
       </div>
-    </section>`).join('')}
+    </section>`).join('')}</div>
     <div class="save-bar">
       <span class="hint">${r.dirty ? '有尚未儲存的修改' : '名單已是最新'}</span>
       ${btn('saveRoster', '💾 儲存名單', { cls: 'primary lg', disabled: !r.dirty || S.busy })}
@@ -1355,6 +1357,136 @@ document.addEventListener('compositionend', () => {
 
 window.addEventListener('beforeunload', (e) => {
   if (S.menu.dirty || S.roster.dirty) { e.preventDefault(); e.returnValue = ''; }
+});
+
+// ---------------------------------------------------------------- 名單：拖曳調整順序
+
+// 單位：拖「⋮⋮」把手；人員：直接拖姓名。拖的時候項目會浮起來跟著指標，放開才寫回草稿（要按「儲存名單」才會存）。
+// 鍵盤：把手或姓名取得焦點後，用方向鍵移動。
+const moveItem = (arr, from, to) => { const [x] = arr.splice(from, 1); arr.splice(to, 0, x); };
+let drag = null;
+
+const dragBox = (d) => (d.kind === 'unit' ? document.getElementById('unitList') : d.el.parentElement);
+const dragOrder = (d) => (d.kind === 'unit'
+  ? [...dragBox(d).children].map((c) => c.dataset.ukey)
+  : [...dragBox(d).querySelectorAll('.member')].map((c) => c.dataset.name));
+
+// 依指標位置，把被拖的項目移到新位置（只動畫面，放開時才寫回草稿）
+function dragReorder(x, y) {
+  const box = dragBox(drag);
+  const list = [...box.children].filter((c) => c !== drag.el && c.matches(drag.kind === 'unit' ? '.unit-card' : '.member'));
+  if (!list.length) return;
+  const vertical = drag.kind === 'unit';
+  let target = list.find((c) => { const r = c.getBoundingClientRect(); return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom; });
+  if (!target) {
+    let best = Infinity;
+    for (const c of list) {
+      const r = c.getBoundingClientRect();
+      const dx = x - (r.left + r.width / 2);
+      const dy = y - (r.top + r.height / 2);
+      const dist = vertical ? Math.abs(dy) : dx * dx + dy * dy * 4; // 人員會換行，同一列優先
+      if (dist < best) { best = dist; target = c; }
+    }
+  }
+  const r = target.getBoundingClientRect();
+  const before = vertical ? y < r.top + r.height / 2 : x < r.left + r.width / 2;
+  if (before) { if (target.previousElementSibling !== drag.el) box.insertBefore(drag.el, target); }
+  else if (target.nextElementSibling !== drag.el) box.insertBefore(drag.el, target.nextSibling);
+}
+
+function dragStart() {
+  const r = drag.el.getBoundingClientRect();
+  const g = drag.el.cloneNode(true);
+  g.classList.add('drag-ghost');
+  g.querySelectorAll('[id],[data-k]').forEach((n) => { n.removeAttribute('id'); n.removeAttribute('data-k'); });
+  Object.assign(g.style, { width: `${r.width}px`, height: `${r.height}px`, left: `${r.left}px`, top: `${r.top}px` });
+  document.body.appendChild(g);
+  Object.assign(drag, { started: true, ghost: g, dx: drag.x0 - r.left, dy: drag.y0 - r.top, before: dragOrder(drag) });
+  drag.el.classList.add('drag-src');
+  document.body.classList.add('dragging');
+  drag.raf = requestAnimationFrame(dragTick);
+}
+
+// 拖到畫面上下緣時自動捲動，並持續依目前位置排序
+function dragTick() {
+  if (!drag?.started) return;
+  if (drag.y < 80) scrollBy(0, -Math.ceil((80 - drag.y) / 5));
+  else if (drag.y > innerHeight - 80) scrollBy(0, Math.ceil((drag.y - (innerHeight - 80)) / 5));
+  dragReorder(drag.x, drag.y);
+  drag.raf = requestAnimationFrame(dragTick);
+}
+
+function dragEnd(commit) {
+  const d = drag;
+  drag = null;
+  if (!d?.started) return;
+  cancelAnimationFrame(d.raf);
+  d.ghost.remove();
+  d.el.classList.remove('drag-src');
+  document.body.classList.remove('dragging');
+  const after = dragOrder(d);
+  if (commit && after.join('\u0000') !== d.before.join('\u0000')) {
+    if (d.kind === 'unit') {
+      editRoster((list) => {
+        const byKey = new Map(list.map((u) => [u.key, u]));
+        list.splice(0, list.length, ...after.map((k) => byKey.get(k)));
+      });
+    } else {
+      const key = d.el.closest('.unit-card').dataset.ukey;
+      editRoster((list) => { list.find((u) => u.key === key).members = after; });
+    }
+  } else {
+    // 沒有改變順序，或拖曳被中斷：用草稿重畫，確保畫面回到正確的順序
+    if (!commit || pendingRender) render();
+  }
+}
+
+document.addEventListener('pointerdown', (e) => {
+  if (S.tab !== 'roster' || S.busy || (e.pointerType === 'mouse' && e.button !== 0)) return;
+  const h = e.target.closest('[data-drag]');
+  if (!h || e.target.closest('.x, input, select, textarea')) return;
+  const kind = h.dataset.drag;
+  drag = { kind, el: kind === 'unit' ? h.closest('.unit-card') : h, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, started: false };
+});
+document.addEventListener('pointermove', (e) => {
+  if (!drag) return;
+  drag.x = e.clientX;
+  drag.y = e.clientY;
+  if (!drag.started) {
+    if (Math.hypot(drag.x - drag.x0, drag.y - drag.y0) < 6) return;
+    dragStart();
+  }
+  drag.ghost.style.left = `${drag.x - drag.dx}px`;
+  drag.ghost.style.top = `${drag.y - drag.dy}px`;
+  dragReorder(drag.x, drag.y);
+  e.preventDefault();
+});
+document.addEventListener('pointerup', () => dragEnd(true));
+document.addEventListener('pointercancel', () => dragEnd(false));
+
+const cardOf = (key) => [...document.querySelectorAll('.unit-card')].find((c) => c.dataset.ukey === key);
+document.addEventListener('keydown', (e) => {
+  const h = e.target.closest?.('[data-drag]');
+  if (!h || !['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+  e.preventDefault();
+  const dir = e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? -1 : 1;
+  const card = h.closest('.unit-card');
+  const key = card.dataset.ukey;
+  if (h.dataset.drag === 'unit') {
+    editRoster((list) => {
+      const i = list.findIndex((u) => u.key === key);
+      if (i + dir >= 0 && i + dir < list.length) moveItem(list, i, i + dir);
+    });
+    cardOf(key)?.querySelector('[data-drag="unit"]')?.focus();
+  } else {
+    const name = h.dataset.name;
+    editRoster((list) => {
+      const u = list.find((x) => x.key === key);
+      const i = u.members.indexOf(name);
+      if (i + dir >= 0 && i + dir < u.members.length) moveItem(u.members, i, i + dir);
+    });
+    [...(cardOf(key)?.querySelectorAll('.member') ?? [])].find((c) => c.dataset.name === name)?.focus();
+  }
 });
 
 // ---------------------------------------------------------------- 啟動
